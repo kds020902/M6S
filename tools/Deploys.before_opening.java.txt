@@ -1,0 +1,522 @@
+package com.portvalkyrie.m6s.siege;
+
+import com.portvalkyrie.m6s.M6S;
+import com.portvalkyrie.m6s.net.DeployMessage;
+import com.portvalkyrie.m6s.net.M6SNet;
+import net.minecraft.ChatFormatting;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundStopSoundPacket;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.player.PlayerEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.registries.ForgeRegistries;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * R6-style deploys: hold the kit and crouch.
+ * <ul>
+ *   <li>Barricade kit facing a doorway or window 2 or 4 wide (the user; up to 3 high): R6's barricade on the
+ *   player's side, in the room cells in front of the opening, flush against it (BarricadeBlock), 3 s. A window
+ *   keeps its glass. Any other width is refused.</li>
+ *   <li>Reinforcement facing a wooden wall: steel over two columns floor to ceiling (connected wood only), or
+ *   looking down at a wooden floor or hatch: a 2 x 2 patch (a big hatch whole, 3 x 3 too), 2 s. The defenders' side is the player's side. As in
+ *   Siege: the folded unit is set down at the foot of the wall, the slats run up to the ceiling, the lever fires the
+ *   anchors through and the panel is locked (on a floor: the plate is laid down, opens over the hatch, bolts in).
+ *   One sound, m6s:reinforce_deploy, cut so its clank lands on the lock (DeployClient.LOCK).</li>
+ * </ul>
+ * Clients draw the motion and a ghost of what is going up (DeployClient). Letting go of crouch, switching item
+ * or walking off cancels; one item per deploy; the player must stand up before the next one.
+ */
+@Mod.EventBusSubscriber(modid = M6S.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE)
+public final class Deploys {
+    public enum Kind {
+        BARRICADE(60), WALL(40), FLOOR(40);   // the barricade as m6s:barricade_deploy, 3 s
+
+        public final int duration;
+
+        Kind(int duration) {
+            this.duration = duration;
+        }
+    }
+
+    /**
+     * Where a wall reinforcement is done from (R6: the panel's middle): on the floor in front of the panel, centred
+     * along it and 0.7 off its face, or the nearest spot with room for the player within 1.5 of that; null if none.
+     * World reads only: the client glides its own player there (DeployClient), the server leaves it be.
+     */
+    public static Vec3 standSpot(net.minecraft.world.level.Level level, net.minecraft.world.entity.player.Player p, List<BlockPos> cells,
+                                 Direction dir) {
+        if (!dir.getAxis().isHorizontal() || cells.isEmpty()) {
+            return null;
+        }
+        Direction.Axis along = dir.getClockWise().getAxis();
+        int lo = Integer.MAX_VALUE, hi = Integer.MIN_VALUE, minY = Integer.MAX_VALUE;
+        for (BlockPos c : cells) {
+            lo = Math.min(lo, c.get(along));
+            hi = Math.max(hi, c.get(along));
+            minY = Math.min(minY, c.getY());
+        }
+        double mid = (lo + hi + 1) / 2.0;
+        double face = cells.get(0).get(dir.getAxis()) + 0.5 + 0.5 * dir.getAxisDirection().getStep();
+        double y = Math.abs(p.getY() - minY) < 0.6 ? p.getY() : minY;
+        Vec3 ideal = null, best = null;
+        double bestD = Double.MAX_VALUE;
+        for (double off : new double[]{0.7, 0.85, 0.55, 1.0, 1.2}) {
+            for (double s : new double[]{0, 0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0, 1.25, -1.25}) {
+                double a = mid + s, n = face + dir.getAxisDirection().getStep() * off;
+                Vec3 at = along == Direction.Axis.X ? new Vec3(a, y, n) : new Vec3(n, y, a);
+                if (ideal == null) {
+                    ideal = at;
+                }
+                double d = at.distanceTo(ideal);
+                if (d > 1.5 || d >= bestD) {
+                    continue;
+                }
+                BlockPos under = BlockPos.containing(at.x, y - 0.5, at.z);
+                if (level.noCollision(p, p.getDimensions(p.getPose()).makeBoundingBox(at))
+                        && !level.getBlockState(under).getCollisionShape(level, under).isEmpty()) {
+                    best = at;
+                    bestD = d;
+                }
+            }
+        }
+        return best;
+    }
+
+    /** What goes up: the cells, and dir = out through the opening (barricade) or the defenders' side (reinforcement). */
+    public record Plan(Kind kind, List<BlockPos> cells, Direction dir) {
+        Vec3 centre() {
+            double x = 0, y = 0, z = 0;
+            for (BlockPos p : cells) {
+                x += p.getX() + 0.5;
+                y += p.getY() + 0.5;
+                z += p.getZ() + 0.5;
+            }
+            return new Vec3(x / cells.size(), y / cells.size(), z / cells.size());
+        }
+
+        BlockPos at() {
+            return BlockPos.containing(centre());
+        }
+    }
+
+    /** a deploy going up: its plan, and the hold (crouched, the same item, the same world, near it, the wood still there) */
+    private record Job(Plan plan, HoldJob<Plan> hold) {
+    }
+
+    private static final double REACH = 3.5;
+    /** why the last search found nothing, when it is not the usual message */
+    private static String lastFail;
+    private static final Map<UUID, Job> JOBS = new HashMap<>();
+
+    /** a barricade or reinforcement going up for this player (or a barricade coming down: BarricadePry) */
+    public static boolean busy(net.minecraft.world.entity.player.Player p) {
+        return JOBS.containsKey(p.getUUID()) || BarricadePry.busy(p);
+    }
+    /** players who must let go of crouch before the next deploy */
+    private static final Set<UUID> RELEASE = new HashSet<>();
+    private static final Map<UUID, Long> HINT = new HashMap<>();
+
+    private Deploys() {
+    }
+
+    @SubscribeEvent
+    public static void onTick(TickEvent.PlayerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || !(event.player instanceof ServerPlayer player) || !(player.level() instanceof ServerLevel level)) {
+            return;
+        }
+        UUID id = player.getUUID();
+        Item held = player.getMainHandItem().getItem();
+        boolean crouch = player.isShiftKeyDown() && !player.isSpectator() && player.isAlive();
+        Job job = JOBS.get(id);
+        if (job != null) {
+            job.hold.tick();
+            return;
+        }
+        if (!crouch) {
+            RELEASE.remove(id);
+            return;
+        }
+        boolean kit = held == Siege.BARRICADE_KIT.get();
+        boolean steel = held == Siege.REINFORCEMENT.get();
+        if (!(kit || steel) || RELEASE.contains(id)) {
+            return;
+        }
+        lastFail = null;
+        Plan plan = kit ? findBarricade(level, player) : findReinforcement(level, player);
+        if (plan == null) {
+            long now = level.getGameTime();
+            Long last = HINT.get(id);
+            if (last == null || now - last >= 20 || now < last) {
+                HINT.put(id, now);
+                String key = lastFail != null ? lastFail : kit ? "message.m6s.barricade.no_opening" : "message.m6s.reinforce.no_wood";
+                player.displayClientMessage(Component.translatable(key).withStyle(ChatFormatting.GOLD), true);
+            }
+            return;
+        }
+        Item item = held;
+        Level at = level;
+        HoldJob<Plan> hold = HoldJob.of(player, plan, plan.kind.duration)
+                .check(h -> {
+                    boolean still = player.isShiftKeyDown() && !player.isSpectator() && player.isAlive();
+                    return !still || player.getMainHandItem().getItem() != item || player.level() != at
+                            || player.position().distanceTo(plan.centre()) > REACH + 1 || !stillValid((ServerLevel) player.level(), plan)
+                            ? HoldJob.End.CANCELLED : null;
+                })
+                .done(() -> finish((ServerLevel) player.level(), player, plan))
+                .ended(e -> stop(player, plan.kind, true));
+        JOBS.put(id, new Job(plan, hold));
+        M6SNet.sendAround(player, new DeployMessage(player.getId(), plan.kind, plan.cells, plan.dir, plan.kind.duration));
+        level.playSound(null, plan.at(), (kit ? M6S.BARRICADE_DEPLOY : M6S.REINFORCE_DEPLOY).get(), SoundSource.PLAYERS, 1f, 1f);
+    }
+
+    @SubscribeEvent
+    public static void onLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+        UUID id = event.getEntity().getUUID();
+        JOBS.remove(id);
+        RELEASE.remove(id);
+        HINT.remove(id);
+    }
+
+    private static String prefix(Kind kind) {
+        return kind == Kind.BARRICADE ? "message.m6s.barricade." : "message.m6s.reinforce.";
+    }
+
+    private static void stop(ServerPlayer player, Kind kind, boolean cancelled) {
+        Job job = JOBS.remove(player.getUUID());
+        RELEASE.add(player.getUUID());
+        M6SNet.sendAround(player, DeployMessage.stop(player.getId(), cancelled));
+        if (cancelled) {
+            player.displayClientMessage(Component.translatable(prefix(kind) + "cancelled").withStyle(ChatFormatting.GRAY), true);
+            if (job != null) {   // the panel drops back, the roll goes: cut its sound for everyone in earshot
+                Vec3 c = job.plan.centre();
+                ClientboundStopSoundPacket cut = new ClientboundStopSoundPacket(
+                        (kind == Kind.BARRICADE ? M6S.BARRICADE_DEPLOY : M6S.REINFORCE_DEPLOY).getId(), SoundSource.PLAYERS);
+                for (ServerPlayer p : player.serverLevel().players()) {
+                    if (p.distanceToSqr(c) < 24 * 24) {
+                        p.connection.send(cut);
+                    }
+                }
+            }
+        }
+    }
+
+    // the progress is the player's own gauge (client/HoldGauge, from the deploy's message)
+
+    private static void finish(ServerLevel level, ServerPlayer player, Plan plan) {
+        if (plan.kind == Kind.BARRICADE) {
+            Map<BlockPos, BlockState> states = BarricadeBlock.layout(level, plan.cells, plan.dir);
+            for (BlockPos c : plan.cells) {
+                level.setBlock(c, states.get(c), 3);
+            }
+            Breakables.resetBarricade(level, plan.cells);
+            pushOut(level, plan.cells);
+            level.playSound(null, plan.at(), SoundEvents.WOOD_PLACE, SoundSource.PLAYERS, 1.3f, 0.9f);
+            level.playSound(null, plan.at(), SoundEvents.ANVIL_LAND, SoundSource.PLAYERS, 0.25f, 1.9f);
+        } else {
+            BlockState steel = Siege.REINFORCED.get().defaultBlockState().setValue(ReinforcedWallBlock.FACING, plan.dir);
+            List<HatchBlock.Quad> quads = new ArrayList<>();   // a big hatch stays one plate: its places carry over
+            List<Integer> sizes = new ArrayList<>();
+            for (BlockPos c : plan.cells) {
+                BlockState was = level.getBlockState(c);
+                boolean hatch = was.getBlock() instanceof HatchBlock;
+                quads.add(hatch ? was.getValue(HatchBlock.QUAD) : HatchBlock.Quad.SINGLE);
+                sizes.add(hatch ? was.getValue(HatchBlock.SIZE) : 2);
+            }
+            // a floor plate faces up and has no left or right (getClockWise() throws for UP)
+            Direction left = plan.dir.getAxis().isHorizontal() ? plan.dir.getClockWise() : Direction.NORTH;
+            for (int i = 0; i < plan.cells.size(); i++) {
+                BlockPos c = plan.cells.get(i);
+                boolean below = plan.cells.contains(c.below());
+                boolean above = plan.cells.contains(c.above());
+                level.setBlock(c, steel.setValue(ReinforcedWallBlock.PART, ReinforcedWallBlock.partFor(plan.dir, below, above))
+                        .setValue(ReinforcedWallBlock.QUAD, quads.get(i)).setValue(ReinforcedWallBlock.SIZE, sizes.get(i))
+                        .setValue(ReinforcedWallBlock.SIDE, ReinforcedWallBlock.sideFor(plan.dir, plan.cells.contains(c.relative(left)),
+                                plan.cells.contains(c.relative(left.getOpposite())))), 3);
+            }
+            for (BlockPos c : plan.cells) {
+                BlockState st = level.getBlockState(c);
+                if (st.getBlock() instanceof ReinforcedWallBlock rw) {
+                    BlockState fixed = rw.shaped(st, level, c);
+                    if (fixed != st) {
+                        level.setBlock(c, fixed, 3);
+                    }
+                }
+            }
+        }
+        if (!player.getAbilities().instabuild) {
+            player.getMainHandItem().shrink(1);
+        }
+        player.displayClientMessage(Component.translatable(prefix(plan.kind) + "done").withStyle(ChatFormatting.GREEN), true);
+        stop(player, plan.kind, false);
+    }
+
+    private static boolean stillValid(ServerLevel level, Plan plan) {
+        for (BlockPos c : plan.cells) {
+            BlockState s = level.getBlockState(c);
+            boolean ok = switch (plan.kind) {
+                case BARRICADE -> BarricadeBlock.room(s);
+                case WALL -> isWallWood(s);
+                case FLOOR -> isFloorWood(s);
+            };
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ---------------------------------------------------------------- reinforcement
+
+    /**
+     * The wooden wall the player looks at: its column and the next one on the side of the crosshair, floor to
+     * ceiling (3 up and down, connected wall wood only: the storey's floorboards and hatches above and below never
+     * join a wall); or the hatch looked down at (R6: hatches only, never plain floorboards): a big hatch (2 x 2 or
+     * 3 x 3) whole, a single one on its own.
+     */
+    static Plan findReinforcement(ServerLevel level, ServerPlayer player) {
+        Vec3 eye = player.getEyePosition();
+        BlockHitResult hit = Breakables.underCovering(level, level.clip(new ClipContext(eye, eye.add(player.getLookAngle().scale(REACH)),
+                ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player)));   // a rug on a hatch: the hatch
+        if (hit.getType() != HitResult.Type.BLOCK) {
+            return null;
+        }
+        BlockPos pos = hit.getBlockPos();
+        Direction face = hit.getDirection();
+        List<BlockPos> cells = new ArrayList<>();
+        BlockState aimed = level.getBlockState(pos);
+        if (face == Direction.UP) {
+            if (!isFloorWood(aimed)) {
+                return null;
+            }
+            if (!(aimed.getBlock() instanceof HatchBlock)) {   // R6: floorboards can't be, only hatches
+                lastFail = "message.m6s.reinforce.hatch_only";
+                return null;
+            }
+            List<BlockPos> hatch = Breakables.hatchUnit(level, pos);
+            if (hatch.size() >= 4) {   // a big hatch is reinforced whole
+                return new Plan(Kind.FLOOR, hatch, Direction.UP);
+            }
+            cells.add(pos);            // a single hatch on its own, never the boards round it
+            return new Plan(Kind.FLOOR, cells, Direction.UP);
+        }
+        if (face.getAxis() == Direction.Axis.Y || !isWallWood(aimed)) {
+            return null;
+        }
+        // the aimed column's wood, floor to ceiling; the straight run of columns along the face with the same span
+        // (wood, or steel already up on this face); the panel of it the aimed column is in
+        List<Integer> span = new ArrayList<>();
+        for (int dy = -3; dy <= 3; dy++) {
+            if (isWallWood(level.getBlockState(pos.above(dy))) && connected(level, pos, pos.above(dy))) {
+                span.add(pos.getY() + dy);
+            }
+        }
+        Direction plus = Direction.fromAxisAndDirection(face.getClockWise().getAxis(), Direction.AxisDirection.POSITIVE);
+        int lo = 0, hi = 0;
+        while (lo < 32 && inRun(level, pos.relative(plus, -(lo + 1)), span, face)) {
+            lo++;
+        }
+        while (hi < 32 && inRun(level, pos.relative(plus, hi + 1), span, face)) {
+            hi++;
+        }
+        if (lo + hi + 1 < 2) {
+            lastFail = "message.m6s.reinforce.narrow";
+            return null;
+        }
+        int[] panel = ReinforcedWallBlock.panelOf(lo + hi + 1, lo);
+        for (int i = panel[0]; i <= panel[1]; i++) {
+            BlockPos col = pos.relative(plus, i - lo);
+            for (int y : span) {
+                if (!isWallWood(level.getBlockState(col.atY(y)))) {
+                    return null;                // part of it is steel already
+                }
+                cells.add(col.atY(y));
+            }
+        }
+        return new Plan(Kind.WALL, cells, face);
+    }
+
+    /** a column of the same wall run: wood (or this face's steel) over the whole span */
+    private static boolean inRun(ServerLevel level, BlockPos col, List<Integer> span, Direction face) {
+        for (int y : span) {
+            BlockState s = level.getBlockState(col.atY(y));
+            boolean steel = s.getBlock() instanceof ReinforcedWallBlock && s.getValue(ReinforcedWallBlock.FACING) == face;
+            if (!isWallWood(s) && !steel) {
+                return false;
+            }
+        }
+        return !span.isEmpty();
+    }
+
+    /** wooden wall: drywall, wallpaper, siding (not the floorboards and hatches) */
+    private static boolean isWallWood(BlockState s) {
+        return s.getBlock() instanceof BreakableBlock b && b.kind == BreakableBlock.Kind.WOOD && !Siege.isFloor(s);
+    }
+
+    private static boolean isFloorWood(BlockState s) {
+        return Siege.isFloor(s);
+    }
+
+    /** p lies in the same unbroken wooden column as the aimed block (no gaps between them). */
+    private static boolean connected(ServerLevel level, BlockPos aimed, BlockPos p) {
+        BlockPos col = new BlockPos(p.getX(), aimed.getY(), p.getZ());
+        int step = p.getY() >= aimed.getY() ? 1 : -1;
+        for (int y = aimed.getY(); y != p.getY() + step; y += step) {
+            if (!isWallWood(level.getBlockState(col.atY(y)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ---------------------------------------------------------------- barricade
+
+    /** Window glass, plain or stained, blocks or panes (it stays: the barricade goes up behind it). */
+    static boolean glass(BlockState s) {
+        ResourceLocation id = ForgeRegistries.BLOCKS.getKey(s.getBlock());
+        return id != null && id.getPath().contains("glass");
+    }
+
+    /** an opening's cell: air, or a window's glass */
+    static boolean open(BlockState s) {
+        return s.isAir() || glass(s);
+    }
+
+    /** Anyone standing in the new panel steps back off it, to the side they are on. */
+    private static void pushOut(ServerLevel level, List<BlockPos> cells) {
+        for (BlockPos c : cells) {
+            BlockState s = level.getBlockState(c);
+            if (!(s.getBlock() instanceof BarricadeBlock) || s.getCollisionShape(level, c).isEmpty()) {
+                continue;
+            }
+            AABB panel = s.getCollisionShape(level, c).bounds().move(c);
+            Direction f = s.getValue(BarricadeBlock.FACING);
+            Direction.Axis ax = f.getAxis();
+            for (ServerPlayer p : level.getEntitiesOfClass(ServerPlayer.class, panel.inflate(0.01))) {
+                if (!p.getBoundingBox().intersects(panel) || p.isSpectator()) {
+                    continue;
+                }
+                double mid = (panel.min(ax) + panel.max(ax)) / 2, at = ax == Direction.Axis.X ? p.getX() : p.getZ();
+                double to = at < mid ? panel.min(ax) - p.getBbWidth() / 2 - 0.02 : panel.max(ax) + p.getBbWidth() / 2 + 0.02;
+                p.teleportTo(ax == Direction.Axis.X ? to : p.getX(), p.getY(), ax == Direction.Axis.Z ? to : p.getZ());
+            }
+        }
+    }
+
+    /**
+     * The doorway or window the player faces (one or two blocks ahead): the barricade's cells are the room cells in
+     * front of it on the player's side, which must be free (air, a torn-down barricade's straps, a rug).
+     */
+    static Plan findBarricade(ServerLevel level, ServerPlayer player) {
+        Direction facing = player.getDirection();
+        BlockPos feet = player.blockPosition();
+        for (int d : new int[]{1, 2}) {
+            for (int dy = 0; dy <= 1; dy++) {
+                BlockPos c = feet.relative(facing, d).above(dy);
+                if (!open(level.getBlockState(c))) {
+                    continue;
+                }
+                List<BlockPos> hole = opening(level, c, facing.getClockWise().getAxis());
+                if (hole == null) {
+                    continue;
+                }
+                long wide = hole.stream().mapToInt(o -> o.get(facing.getClockWise().getAxis())).distinct().count();
+                if (wide != 2 && wide != 4) {
+                    lastFail = "message.m6s.barricade.bad_width";
+                    return null;
+                }
+                List<BlockPos> cells = new ArrayList<>();
+                for (BlockPos o : hole) {
+                    BlockPos r = o.relative(facing.getOpposite());
+                    BlockState s = level.getBlockState(r);
+                    if (BarricadeBlock.standing(s)) {
+                        lastFail = "message.m6s.barricade.already";
+                        return null;
+                    }
+                    if (!BarricadeBlock.room(s)) {
+                        lastFail = "message.m6s.barricade.no_room";
+                        return null;
+                    }
+                    cells.add(r);
+                }
+                return new Plan(Kind.BARRICADE, cells, facing);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The opening (air or glass) containing start, at most 4 wide along `axis` and 3 high: solid frame at both ends
+     * and above, something solid underneath, no full block in front or behind (a passage, not a niche).
+     */
+    static List<BlockPos> opening(net.minecraft.world.level.BlockGetter level, BlockPos start, Direction.Axis axis) {
+        BlockPos floor = start;
+        for (int i = 0; i < 3 && open(level.getBlockState(floor.below())); i++) {
+            floor = floor.below();
+        }
+        if (open(level.getBlockState(floor.below()))) {
+            return null;
+        }
+        Direction along = Direction.fromAxisAndDirection(axis, Direction.AxisDirection.POSITIVE);
+        BlockPos lo = floor;
+        BlockPos hi = floor;
+        int width = 1;
+        while (open(level.getBlockState(lo.relative(along.getOpposite()))) && width <= 4) {
+            lo = lo.relative(along.getOpposite());
+            width++;
+        }
+        while (open(level.getBlockState(hi.relative(along))) && width <= 4) {
+            hi = hi.relative(along);
+            width++;
+        }
+        if (width > 4 || open(level.getBlockState(lo.relative(along.getOpposite()))) || open(level.getBlockState(hi.relative(along)))) {
+            return null;
+        }
+        int h = 0;
+        while (h < 4 && open(level.getBlockState(floor.above(h)))) {
+            h++;
+        }
+        if (h < 1 || h > 3) {
+            return null;
+        }
+        Direction normal = along.getClockWise();
+        for (Direction s : new Direction[]{normal, normal.getOpposite()}) {
+            BlockPos p = floor.relative(s);
+            BlockState side = level.getBlockState(p);
+            if (!glass(side) && side.isCollisionShapeFullBlock(level, p)) {
+                return null;
+            }
+        }
+        List<BlockPos> cells = new ArrayList<>();
+        for (BlockPos p : BlockPos.betweenClosed(lo, hi.above(h - 1))) {
+            if (!open(level.getBlockState(p))) {
+                return null;
+            }
+            cells.add(p.immutable());
+        }
+        return cells;
+    }
+}

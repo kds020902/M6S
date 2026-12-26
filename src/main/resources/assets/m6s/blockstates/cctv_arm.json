@@ -1,0 +1,1 @@
+{"variants":{"facing=north":{"model":"m6s:block/cctv_arm"},"facing=east":{"model":"m6s:block/cctv_arm","y":90},"facing=south":{"model":"m6s:block/cctv_arm","y":180},"facing=west":{"model":"m6s:block/cctv_arm","y":270}}}

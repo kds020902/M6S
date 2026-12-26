@@ -1,0 +1,23 @@
+# Gradle / 빌드 산출물
+.gradle/
+build/
+logs/
+out/
+
+# 외부 의존 모드 / 참고 / 스테이징
+libs/
+ref/
+*.stage/
+*.stage.jar
+*.install.jar
+*.pending.jar
+*.prev.jar
+*.before_modupdate
+*.old.ogg
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+Thumbs.db
+Desktop.ini

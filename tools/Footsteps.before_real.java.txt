@@ -1,0 +1,94 @@
+package com.portvalkyrie.m6s.match;
+
+import com.portvalkyrie.m6s.M6S;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.event.PlayLevelSoundEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.registries.DeferredRegister;
+import net.minecraftforge.registries.RegistryObject;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Other players' footsteps as tactical information, R6-style. The server's step sound for a player (the one every other
+ * client gets; the mover's own is their client's and stays) is swapped for our own by surface and gait, with its own
+ * reach (sounds.json attenuation_distance, the same in the event's fixed range): an ordinary sound at their feet, so
+ * Sound Physics Remastered gives it its reverb and wall occlusion. One sound, never both. The source files are
+ * vanilla's for now.
+ */
+@Mod.EventBusSubscriber(modid = M6S.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE)
+public final class Footsteps {
+    public enum Gait {
+        SPRINT("sprint", 20, 1f), WALK("walk", 16, 0.55f), CROUCH("crouch", 6, 0.1f);
+
+        final String id;
+        final float range, volume;
+
+        Gait(String id, float range, float volume) {
+            this.id = id;
+            this.range = range;
+            this.volume = volume;
+        }
+    }
+
+    private static final String[] SURFACES = {"wood", "metal", "carpet", "stone", "glass", "grass"};
+    private static final Set<String> WOOD = Set.of("wood", "bamboo_wood", "cherry_wood", "nether_wood", "bamboo_wood_hanging_sign",
+            "nether_wood_hanging_sign", "hanging_sign", "ladder", "scaffolding", "bamboo");
+    private static final Set<String> METAL = Set.of("metal", "netherite_block", "copper", "chain", "anvil", "lantern");
+    private static final Set<String> CARPET = Set.of("wool", "moss_carpet");
+    private static final Set<String> SOFT = Set.of("grass", "gravel", "sand", "suspicious_sand", "suspicious_gravel", "rooted_dirt", "moss", "snow",
+            "mud", "soul_sand", "soul_soil", "nylium", "vine", "azalea", "azalea_leaves", "cherry_leaves", "wart_block", "nether_sprouts", "roots",
+            "fungus", "stem", "powder_snow");
+
+    private Footsteps() {
+    }
+
+    /** each surface and gait's sound event, by name */
+    public static Map<String, RegistryObject<SoundEvent>> register(DeferredRegister<SoundEvent> sounds) {
+        Map<String, RegistryObject<SoundEvent>> out = new HashMap<>();
+        for (String s : SURFACES) {
+            for (Gait g : Gait.values()) {
+                String name = "step_" + s + "_" + g.id;
+                out.put(name, sounds.register(name, () -> SoundEvent.createFixedRangeEvent(new ResourceLocation(M6S.MODID, name), g.range)));
+            }
+        }
+        return out;
+    }
+
+    private static String surface(String type) {
+        return WOOD.contains(type) ? "wood" : METAL.contains(type) ? "metal" : CARPET.contains(type) ? "carpet"
+                : "glass".equals(type) ? "glass" : SOFT.contains(type) ? "grass" : "stone";
+    }
+
+    /** a player's step (blocks' `block.<type>.step` sounds, in the players' category, right at a player) goes out as ours */
+    @SubscribeEvent
+    public static void onSound(PlayLevelSoundEvent.AtPosition event) {
+        if (!(event.getLevel() instanceof ServerLevel level) || event.getSource() != SoundSource.PLAYERS || event.getSound() == null) {
+            return;
+        }
+        ResourceLocation id = event.getSound().value().getLocation();
+        String path = id.getPath();
+        if (!"minecraft".equals(id.getNamespace()) || !path.startsWith("block.") || !path.endsWith(".step")) {
+            return;
+        }
+        Vec3 at = event.getPosition();
+        for (ServerPlayer p : level.players()) {
+            if (p.position().distanceToSqr(at) < 1e-4) {
+                Gait g = p.isCrouching() ? Gait.CROUCH : p.isSprinting() ? Gait.SPRINT : Gait.WALK;
+                String type = path.substring("block.".length(), path.length() - ".step".length());
+                event.setSound(null);
+                level.playSound(p, at.x, at.y, at.z, M6S.STEPS.get("step_" + surface(type) + "_" + g.id).get(), SoundSource.PLAYERS, g.volume,
+                        0.95f + level.random.nextFloat() * 0.1f);
+                return;
+            }
+        }
+    }
+}

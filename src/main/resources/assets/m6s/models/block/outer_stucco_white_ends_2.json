@@ -1,0 +1,1 @@
+{"parent":"minecraft:block/block","textures":{"o":"m6s:block/stucco_tan_2","i":"m6s:block/drywall_white_solid","particle":"m6s:block/stucco_tan_2"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#o","cullface":"up"},"down":{"texture":"#o","cullface":"down"}}}]}

@@ -1,0 +1,1 @@
+{"loader":"forge:separate_transforms","base":{"parent":"m6s:item/reinforcement_empty"},"perspectives":{"gui":{"parent":"minecraft:item/generated","textures":{"layer0":"m6s:item/hard_breach"}},"ground":{"parent":"minecraft:item/generated","textures":{"layer0":"m6s:item/hard_breach"}},"fixed":{"parent":"minecraft:item/generated","textures":{"layer0":"m6s:item/hard_breach"}}}}

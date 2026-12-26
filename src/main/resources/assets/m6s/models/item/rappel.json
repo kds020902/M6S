@@ -1,0 +1,1 @@
+{"loader":"forge:separate_transforms","base":{"parent":"m6s:item/rappel_held"},"perspectives":{"gui":{"parent":"minecraft:item/generated","textures":{"layer0":"m6s:item/rappel"}},"ground":{"parent":"minecraft:item/generated","textures":{"layer0":"m6s:item/rappel"}},"fixed":{"parent":"minecraft:item/generated","textures":{"layer0":"m6s:item/rappel"}}}}

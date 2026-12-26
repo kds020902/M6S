@@ -1,0 +1,11 @@
+{
+ "replace": false,
+ "values": [
+  "m6s:breach_charge",
+  "m6s:hard_breach",
+  "m6s:cluster_charge",
+  "m6s:drone",
+  "m6s:shock_drone",
+  "m6s:adrenal_surge"
+ ]
+}

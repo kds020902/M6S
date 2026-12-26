@@ -1,0 +1,9 @@
+{
+ "replace": false,
+ "values": [
+  "m6s:charge",
+  "m6s:cluster_drill",
+  "m6s:drone",
+  "m6s:gas_canister"
+ ]
+}
